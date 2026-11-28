@@ -1,5 +1,12 @@
 # Project configuration: Each module has its own settings in a separate section.
 
+# One seed for the training/testing process and its DataLoaders.
+experiment:
+  seed: 42
+  deterministic: true
+  # Currently only inspect_data is implemented; train/test will be added later.
+  mode: inspect_data
+
 depth:
   # Model version to use: v2 or v3
   version: v3
@@ -59,4 +66,3 @@ data:
     batch_size: 2
     num_workers: 0
     shuffle_train: true
-    seed: 42

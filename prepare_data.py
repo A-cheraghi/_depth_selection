@@ -27,13 +27,30 @@ PATH_KEYS = ('image_dir', 'depth_dir', 'label_dir', 'train_split_file',
              'val_split_file', 'prepared_dir')
 
 
-def load_data_config(config_path=DEFAULT_CONFIG):
+def load_project_config(config_path=DEFAULT_CONFIG):
+    """Read the one shared YAML and validate the experiment seed."""
     config_path = Path(config_path).expanduser()
     if not config_path.is_file():
         raise FileNotFoundError(f'Config file not found: {config_path}')
     with config_path.open('r', encoding='utf-8') as f:
         config = yaml.safe_load(f) or {}
-    if not isinstance(config, dict) or not isinstance(config.get('data'), dict):
+    if not isinstance(config, dict):
+        raise ValueError('config.yaml must contain a YAML mapping.')
+    experiment = config.get('experiment')
+    if not isinstance(experiment, dict):
+        raise ValueError('Add experiment: with seed: 42 and deterministic: true to config.yaml.')
+    seed = experiment.get('seed')
+    if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 2**32 - 1:
+        raise ValueError('experiment.seed must be an integer between 0 and 4294967295.')
+    deterministic = experiment.get('deterministic', True)
+    if not isinstance(deterministic, bool):
+        raise ValueError('experiment.deterministic must be true or false.')
+    return config
+
+
+def load_data_config(config_path=DEFAULT_CONFIG):
+    config = load_project_config(config_path)
+    if not isinstance(config.get('data'), dict):
         raise ValueError('Add a data: section to config.yaml; see the supplied config.yaml.')
     section = config['data']
     paths = {}
@@ -52,14 +69,15 @@ def load_data_config(config_path=DEFAULT_CONFIG):
     bs = loader.get('batch_size', 2)
     workers = loader.get('num_workers', 0)
     shuffle = loader.get('shuffle_train', True)
-    seed = loader.get('seed', 42)
-    for name, value, minimum in [('batch_size', bs, 1), ('num_workers', workers, 0), ('seed', seed, 0)]:
+    if 'seed' in loader:
+        raise ValueError('Remove data.loader.seed from config.yaml; use experiment.seed as the single seed.')
+    for name, value, minimum in [('batch_size', bs, 1), ('num_workers', workers, 0)]:
         if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
             raise ValueError(f'data.loader.{name} must be an integer >= {minimum}.')
     if not isinstance(shuffle, bool):
         raise ValueError('data.loader.shuffle_train must be true or false.')
-    return {**paths, 'expected_proposals': p,
-            'loader': {'batch_size': bs, 'num_workers': workers, 'shuffle_train': shuffle, 'seed': seed}}
+    return {**paths, 'expected_proposals': p, 'seed': config['experiment']['seed'],
+            'loader': {'batch_size': bs, 'num_workers': workers, 'shuffle_train': shuffle}}
 
 
 def read_split(path):
@@ -292,8 +310,18 @@ class SelectionDataset:
         return {'image_id': image_id, 'image_rgb': image_rgb, 'depth': depth, 'label': label}
 
 
+def seed_worker(worker_id):
+    """Derive a reproducible, distinct worker seed from PyTorch's worker seed."""
+    import random
+    import torch
+
+    worker_seed = torch.initial_seed() % (2**32)
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+
+
 def make_dataloader(split, config_path=DEFAULT_CONFIG):
-    """Create train or validation loader using the shared YAML settings.
+    """Create one loader using experiment.seed and the shared YAML settings.
 
     Batch size is in images. GT data is for supervision/evaluation only; it
     must not be used as input to a future inference model.
@@ -304,13 +332,14 @@ def make_dataloader(split, config_path=DEFAULT_CONFIG):
     dataset = SelectionDataset(split, config_path)
     settings = dataset.cfg['loader']
     generator = torch.Generator()
-    generator.manual_seed(settings['seed'])
+    generator.manual_seed(dataset.cfg['seed'])
     return DataLoader(
         dataset,
         batch_size=settings['batch_size'],
         shuffle=(settings['shuffle_train'] if split == 'train' else False),
         num_workers=settings['num_workers'],
         collate_fn=collate_images,
+        worker_init_fn=seed_worker,
         drop_last=False,
         generator=generator,
     )
@@ -318,16 +347,11 @@ def make_dataloader(split, config_path=DEFAULT_CONFIG):
 
 # === 5. Command-line preparation and index creation ===
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--config', default=str(DEFAULT_CONFIG), help='Path to shared config.yaml')
-    p.add_argument('--check-only', action='store_true', help='Validate without writing any files')
-    p.add_argument('--limit', type=int, help='With --check-only, check at most this many images per split')
-    p.add_argument('--overwrite', action='store_true', help='Replace previously prepared index files')
-    args = p.parse_args()
-    if args.limit is not None and (args.limit < 1 or not args.check_only):
-        p.error('--limit must be positive and can only be used with --check-only')
-    cfg = load_data_config(args.config)
+def prepare_datasets(config_path=DEFAULT_CONFIG, *, check_only=False, limit=None, overwrite=False):
+    """Validate inputs and create indexes; also callable from train_test.py."""
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or not check_only):
+        raise ValueError('limit must be positive and can only be used with check_only=True')
+    cfg = load_data_config(config_path)
     splits = get_splits(cfg)
     for key in ('image_dir', 'depth_dir', 'label_dir'):
         if not Path(cfg[key]).is_dir():
@@ -337,12 +361,12 @@ def main():
         if out == Path(cfg[key]):
             raise ValueError(f'prepared_dir must differ from {key}')
     names = ('train.jsonl', 'val.jsonl', 'metadata.json')
-    if not args.check_only and not args.overwrite and any((out / name).exists() for name in names):
+    if not check_only and not overwrite and any((out / name).exists() for name in names):
         raise FileExistsError(f'Index files already exist in {out}; use --overwrite to rebuild them.')
     records, errors = {}, []
     error_count = 0
     for split, ids in splits.items():
-        selected = ids[:args.limit] if args.limit is not None else ids
+        selected = ids[:limit] if limit is not None else ids
         records[split] = []
         print(f'Checking {split}: {len(selected)} images', flush=True)
         for i, image_id in enumerate(selected, 1):
@@ -361,7 +385,7 @@ def main():
         if error_count > len(errors):
             print(f'... plus {error_count - len(errors)} more errors.', file=sys.stderr)
         raise ValueError(f'{error_count} images failed validation; no index files were written.')
-    if args.check_only:
+    if check_only:
         print('Check passed. No files were written.')
         return 0
 
@@ -382,6 +406,19 @@ def main():
             os.replace(tmp / name, out / name)
     print(f"Done. train={len(records['train'])}, val={len(records['val'])}. Index files: {out}")
     return 0
+
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--config', default=str(DEFAULT_CONFIG), help='Path to shared config.yaml')
+    p.add_argument('--check-only', action='store_true', help='Validate without writing any files')
+    p.add_argument('--limit', type=int, help='With --check-only, check at most this many images per split')
+    p.add_argument('--overwrite', action='store_true', help='Replace previously prepared index files')
+    args = p.parse_args()
+    if args.limit is not None and (args.limit < 1 or not args.check_only):
+        p.error('--limit must be positive and can only be used with --check-only')
+    return prepare_datasets(args.config, check_only=args.check_only, limit=args.limit, overwrite=args.overwrite)
 
 
 if __name__ == '__main__':
